@@ -1,0 +1,639 @@
+diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/ui/PayloadDumperApp.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/ui/PayloadDumperApp.kt
+index 10866db..67b7eb4 100644
+--- a/app/src/main/java/com/rcmiku/payload/dumper/compose/ui/PayloadDumperApp.kt
++++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/ui/PayloadDumperApp.kt
+@@ -113,6 +113,8 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
+     val keyboardController = LocalSoftwareKeyboardController.current
+     val pathOrUrl =
+         rememberSaveable { mutableStateOf(PreferencesUtil().perfGet("pathOrUrl") ?: "") }
++    // 本次选中的 SAF Uri。为 null 或与输入框文本不一致时，解析走路径分支。
++    val selectedUri = remember { mutableStateOf<Uri?>(null) }
+     val partitionInfoList by viewModel.cachePartitionInfoList.collectAsState()
+     val archiveInfo = viewModel.archiveInfo.collectAsState()
+     val payload = viewModel.payload.collectAsState()
+@@ -129,12 +131,30 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
+     val searchValue = viewModel.search.collectAsState()
+ 
+     val launcher = rememberLauncherForActivityResult(
+-        contract = ActivityResultContracts.GetContent(),
++        // GetContent 只会进 AOSP DocumentsUI，且拿不到持久授权；
++        // 改用 OpenDocument 后，Android 16/17 的厂商 ROM 会交给自家文件管理选择器，
++        // 同时也能用 ContentResolver 从返回的 content:// Uri 读文件。
++        contract = ActivityResultContracts.OpenDocument(),
+         onResult = { uri: Uri? ->
+-            uri?.let {
+-                getRealPathFromUri(context = AppContextUtil.context, uri)?.let { path ->
+-                    pathOrUrl.value = path
+-                    PreferencesUtil().perfSet("pathOrUrl", path)
++            uri?.let { picked ->
++                runCatching {
++                    AppContextUtil.context.contentResolver.takePersistableUriPermission(
++                        picked,
++                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
++                    )
++                }
++                selectedUri.value = picked
++                val realPath = getRealPathFromUri(context = AppContextUtil.context, uri = picked)
++                if (realPath != null && !realPath.startsWith("/proc/self/fd/")) {
++                    // provider 能给出真实文件路径：保持原来的路径显示与持久化
++                    pathOrUrl.value = realPath
++                    PreferencesUtil().perfSet("pathOrUrl", realPath)
++                } else {
++                    // 无法转成路径（msf:/数字 id/厂商自有 provider）：
++                    // 直接保存 content:// URI，解析时用 ContentResolver 随机读。
++                    val uriString = picked.toString()
++                    pathOrUrl.value = uriString
++                    PreferencesUtil().perfSet("pathOrUrl", uriString)
+                 }
+             }
+         }
+@@ -309,7 +329,7 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
+                                 title = stringResource(R.string.from_local),
+                                 onClick = {
+                                     if (isManageExternalStoragePermissionGranted())
+-                                        launcher.launch("application/zip")
++                                        launcher.launch(arrayOf("application/zip"))
+                                     else
+                                         showRequestPermissionDialog.value = true
+                                 }
+@@ -349,6 +369,11 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
+                                     coroutineScope.launch {
+                                         ParseUtil().parse(
+                                             pathOrUrl = pathOrUrl.value,
++                                            // 只有输入框内容仍是选中的 Uri 时才用 Uri 读，
++                                            // 用户手动改过路径则忽略旧的 Uri
++                                            uri = selectedUri.value?.takeIf {
++                                                it.toString() == pathOrUrl.value
++                                            },
+                                             onSuccess = { payloadTemp ->
+                                                 viewModel.initPayloadDumper(payload = payloadTemp)
+                                                 focusManager.clearFocus()
+diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/DumpUtil.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/DumpUtil.kt
+index a288cf5..0e62a33 100644
+--- a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/DumpUtil.kt
++++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/DumpUtil.kt
+@@ -46,7 +46,7 @@ class DumpUtil {
+                         } else {
+                             PayloadUtil.extractPartition(
+                                 it,
+-                                RandomAccessFileUtil.raf,
++                                RandomAccessFileUtil.source,
+                                 outputDir,
+                                 payload,
+                                 onProgressUpdate
+diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/MiscUtil.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/MiscUtil.kt
+index 165a98c..ffe3f8f 100644
+--- a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/MiscUtil.kt
++++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/MiscUtil.kt
+@@ -3,6 +3,7 @@ package com.rcmiku.payload.dumper.compose.utils
+ import android.content.Context
+ import android.net.Uri
+ import android.os.Environment
++import android.os.storage.StorageManager
+ import android.provider.DocumentsContract
+ import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.ui.graphics.Shape
+@@ -80,28 +81,86 @@ object MiscUtil {
+         }
+     }
+ 
++    /**
++     * 把 SAF 返回的 Uri 转成可直接给 RandomAccessFile 用的真实文件路径。
++     *
++     * 依次尝试：
++     * 1. `file://` Uri
++     * 2. DownloadProvider / MediaProvider 的 `raw:<绝对路径>`
++     * 3. `primary:` / `home:`（内部存储）
++     * 4. `1234-ABCD:`（SD 卡、U 盘）
++     * 5. 打开 fd，用 /proc/self/fd/<n> 的 canonicalPath 解析真实路径
++     *
++     * 返回 null 表示拿不到路径（如 `msf:`、`msd:`、厂商自有 provider），
++     * 这种情况请直接用 ContentResolver + openFileDescriptor 读取。
++     */
+     fun getRealPathFromUri(context: Context, uri: Uri): String? {
+-        if (DocumentsContract.isDocumentUri(context, uri)) {
+-            val docId = DocumentsContract.getDocumentId(uri)
+-            val split = docId.split(":")
+-            if (split.size == 2) {
+-                val type = split[0]
+-                val path = split[1]
+-                if ("primary" == type) {
+-                    return Environment.getExternalStorageDirectory().absolutePath + "/" + path
+-                }
++        if (uri.scheme == "file") {
++            return uri.path?.takeIf { it.isReadable() }
++        }
++
++        val docId = when {
++            DocumentsContract.isDocumentUri(context, uri) ->
++                DocumentsContract.getDocumentId(uri)
++
++            DocumentsContract.isTreeUri(uri) ->
++                DocumentsContract.getTreeDocumentId(uri)
++
++            else -> null
++        }
++
++        if (!docId.isNullOrEmpty()) {
++            // DownloadProvider: raw:/storage/emulated/0/Download/xxx.zip
++            if (docId.startsWith("raw:")) {
++                val rawPath = docId.removePrefix("raw:")
++                if (rawPath.isReadable()) return rawPath
+             }
+-        } else if (DocumentsContract.isTreeUri(uri)) {
+-            val treeDocumentId = DocumentsContract.getTreeDocumentId(uri)
+-            val split = treeDocumentId.split(":")
+-            if (split.size == 2) {
+-                val type = split[0]
+-                val path = split[1]
+-                if ("primary" == type) {
+-                    return Environment.getExternalStorageDirectory().absolutePath + "/" + path
++
++            val separator = docId.indexOf(':')
++            if (separator > 0) {
++                val volumeId = docId.substring(0, separator)
++                val relativePath = docId.substring(separator + 1)
++                if (relativePath.isNotEmpty()) {
++                    val basePath = when {
++                        volumeId.equals("primary", true) -> externalStoragePath()
++                        volumeId.equals("home", true) -> externalStoragePath()
++                        else -> getStorageVolumePath(context, volumeId)
++                    }
++                    if (basePath != null) {
++                        val fullPath = "$basePath/$relativePath"
++                        if (fullPath.isReadable()) return fullPath
++                    }
+                 }
+             }
+         }
+-        return null
++
++        return getPathFromFileDescriptor(context, uri)
++    }
++
++    private fun externalStoragePath(): String =
++        Environment.getExternalStorageDirectory().absolutePath
++
++    private fun getStorageVolumePath(context: Context, volumeId: String): String? {
++        val storageManager =
++            context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager ?: return null
++        return storageManager.storageVolumes.firstOrNull { volume ->
++            volume.uuid?.equals(volumeId, ignoreCase = true) == true ||
++                    volume.directory?.name?.equals(volumeId, ignoreCase = true) == true
++        }?.directory?.absolutePath
++    }
++
++    /** 用 fd 的 canonicalPath 解析真实文件；解析不到就返回 null，由调用方改用 Uri 读取。 */
++    private fun getPathFromFileDescriptor(context: Context, uri: Uri): String? {
++        return try {
++            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
++                // 用 canonicalPath 解析 /proc/self/fd/<n> 指向的真实文件，避免依赖隐藏 API
++                val linkPath = runCatching {
++                    File("/proc/self/fd/${pfd.fd}").canonicalPath
++                }.getOrNull()
++                linkPath?.takeIf { it.startsWith("/") && File(it).canRead() }
++            }
++        } catch (throwable: Throwable) {
++            null
++        }
+     }
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/ParseUtil.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/ParseUtil.kt
+index 4224eb6..2e8033b 100644
+--- a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/ParseUtil.kt
++++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/ParseUtil.kt
+@@ -1,5 +1,8 @@
+ package com.rcmiku.payload.dumper.compose.utils
+ 
++import android.net.Uri
++import android.os.ParcelFileDescriptor
++import android.provider.OpenableColumns
+ import android.widget.Toast
+ import com.rcmiku.payload.dumper.compose.R
+ import com.rcmiku.payload.dumper.compose.model.Payload
+@@ -9,29 +12,118 @@ import com.rcmiku.payload.dumper.compose.utils.MiscUtil.isValidUrl
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.withContext
+ import java.io.File
++import java.io.IOException
+ import java.io.RandomAccessFile
+ 
+ class ParseUtil {
+     lateinit var payload: Payload
+ 
+-    suspend fun parse(pathOrUrl: String, onSuccess: (Payload) -> Unit) {
+-        if (pathOrUrl.isNotBlank() && pathOrUrl.isValidUrl()) {
+-            handleParsing(pathOrUrl, onSuccess) {
+-                HttpUtil.init(pathOrUrl)
+-                val payloadOffset = PayloadUtil.getPayloadOffset(pathOrUrl)
+-                PayloadUtil.initPayload(HttpUtil.getFileName(), HttpUtil, payloadOffset)
++    /**
++     * @param pathOrUrl 用于显示 / 保存 / URL 解析的字符串
++     * @param uri 本地选取得到的 SAF Uri。非空时优先用 ContentResolver 读取，
++     *            不再依赖 Uri → 文件路径的转换结果。
++     */
++    suspend fun parse(
++        pathOrUrl: String,
++        uri: Uri? = null,
++        onSuccess: (Payload) -> Unit
++    ) {
++        when {
++            uri != null -> {
++                handleParsing(pathOrUrl, onSuccess) {
++                    parseUri(uri)
++                }
++            }
++
++            // 应用重启后从偏好设置里恢复的 content:// 路径
++            pathOrUrl.startsWith("content://") -> {
++                handleParsing(pathOrUrl, onSuccess) {
++                    parseUri(Uri.parse(pathOrUrl))
++                }
++            }
++
++            // 有的厂商选择器会直接返回 file://
++            pathOrUrl.startsWith("file://") -> {
++                val filePath = Uri.parse(pathOrUrl).path
++                if (filePath.isNullOrEmpty() || !filePath.isReadable()) {
++                    showToast(R.string.url_error_message)
++                } else {
++                    handleParsing(pathOrUrl, onSuccess) {
++                        RandomAccessFileUtil.init(openFileSource(filePath))
++                        val fileName = File(filePath).name
++                        val payloadOffset = PayloadUtil.getPayloadOffset(
++                            RandomAccessFileUtil.source,
++                            fileName
++                        )
++                        PayloadUtil.initPayload(
++                            fileName,
++                            RandomAccessFileUtil.source,
++                            payloadOffset
++                        )
++                    }
++                }
++            }
++
++            pathOrUrl.isNotBlank() && pathOrUrl.isValidUrl() -> {
++                handleParsing(pathOrUrl, onSuccess) {
++                    HttpUtil.init(pathOrUrl)
++                    val payloadOffset = PayloadUtil.getPayloadOffset(pathOrUrl)
++                    PayloadUtil.initPayload(HttpUtil.getFileName(), HttpUtil, payloadOffset)
++                }
++            }
++
++            pathOrUrl.isReadable() -> {
++                handleParsing(pathOrUrl, onSuccess) {
++                    val source = withContext(Dispatchers.IO) { openFileSource(pathOrUrl) }
++                    RandomAccessFileUtil.init(source)
++                    val fileName = File(pathOrUrl).name
++                    val payloadOffset = PayloadUtil.getPayloadOffset(source, fileName)
++                    PayloadUtil.initPayload(fileName, source, payloadOffset)
++                }
+             }
+-        } else if (pathOrUrl.isReadable()) {
+-            handleParsing(pathOrUrl, onSuccess) {
+-                val payloadOffset = PayloadUtil.getPayloadOffset(pathOrUrl)
+-                val raf = withContext(Dispatchers.IO) { RandomAccessFile(pathOrUrl, "rw") }
+-                RandomAccessFileUtil.init(raf)
+-                val fileName = File(pathOrUrl).name
+-                PayloadUtil.initPayload(fileName, raf, payloadOffset)
++
++            else -> showToast(R.string.url_error_message)
++        }
++    }
++
++    // 只读打开：只需解析/读取，用 "r" 才能在只读卷上工作
++    private fun openFileSource(path: String): SeekableSource =
++        RandomAccessFileSource(RandomAccessFile(path, "r"))
++
++    /**
++     * 通过 ContentResolver 打开所选文件，直接用 FileChannel 随机读。
++     * 适用于 recent / 下载 / 文档等任何 provider 返回的 content:// Uri。
++     */
++    private suspend fun parseUri(uri: Uri): Payload {
++        val fileName = getDisplayName(uri)
++        val source = withContext(Dispatchers.IO) {
++            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
++                ?: throw IOException(context.getString(R.string.url_error_message))
++            val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
++            ParcelFileSource(stream.channel, stream, pfd.statSize)
++        }
++        RandomAccessFileUtil.init(source)
++        val payloadOffset = PayloadUtil.getPayloadOffset(source, fileName)
++        return PayloadUtil.initPayload(fileName, source, payloadOffset)
++    }
++
++    private fun getDisplayName(uri: Uri): String {
++        runCatching {
++            context.contentResolver.query(
++                uri,
++                arrayOf(OpenableColumns.DISPLAY_NAME),
++                null,
++                null,
++                null
++            )?.use { cursor ->
++                if (cursor.moveToFirst()) {
++                    val name = cursor.getString(0)
++                    if (!name.isNullOrEmpty()) return name
++                }
+             }
+-        } else {
+-            showToast(R.string.url_error_message)
+         }
++        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
++            ?: "payload.zip"
+     }
+ 
+     private suspend fun handleParsing(
+@@ -61,8 +153,7 @@ class ParseUtil {
+     }
+ 
+     private fun savePreference(pathOrUrl: String) {
+-        val key = if (pathOrUrl.isValidUrl()) "pathOrUrl" else "url"
+-        PreferencesUtil().perfSet(key, pathOrUrl)
++        PreferencesUtil().perfSet("pathOrUrl", pathOrUrl)
+     }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/PayloadUtil.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/PayloadUtil.kt
+index 67a1df6..f1892d9 100644
+--- a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/PayloadUtil.kt
++++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/PayloadUtil.kt
+@@ -24,7 +24,6 @@ import java.io.File
+ import java.io.FileOutputStream
+ import java.io.IOException
+ import java.io.RandomAccessFile
+-import java.nio.channels.Channels
+ import java.nio.charset.StandardCharsets
+ import java.nio.file.Files
+ import java.nio.file.Paths
+@@ -40,33 +39,33 @@ object PayloadUtil {
+ 
+     private fun initPayloadLocal(
+         fileName: String,
+-        raf: RandomAccessFile,
++        source: SeekableSource,
+         payloadOffset: Long
+     ): Payload {
+-        raf.seek(payloadOffset)
++        source.seek(payloadOffset)
+         val magicBytes = ByteArray(4)
+ 
+-        raf.readFully(magicBytes)
++        source.readFully(magicBytes)
+         if (String(magicBytes, StandardCharsets.UTF_8) != MAGIC_VALUE) {
+             throw RuntimeException("Invalid magic value")
+         }
+ 
+-        val fileFormatVersion = raf.readLong()
++        val fileFormatVersion = source.readLong()
+         if (fileFormatVersion != FORMAT_VERSION) {
+             throw RuntimeException("Unsupported file format version")
+         }
+ 
+-        val manifestSize = raf.readLong()
+-        val metadataSignatureSize = raf.readInt()
++        val manifestSize = source.readLong()
++        val metadataSignatureSize = source.readInt()
+ 
+         val manifest = ByteArray(manifestSize.toInt())
+-        raf.readFully(manifest)
++        source.readFully(manifest)
+ 
+         val metadataSignatureMessage = ByteArray(metadataSignatureSize)
+-        raf.readFully(metadataSignatureMessage)
++        source.readFully(metadataSignatureMessage)
+ 
+         val deltaArchiveManifest = UpdateMetadata.DeltaArchiveManifest.parseFrom(manifest)
+-        val dataOffset: Long = raf.channel.position()
++        val dataOffset: Long = source.position
+         val payloadHeader = PayloadHeader(fileFormatVersion, manifestSize, metadataSignatureSize)
+         return Payload(
+             fileName,
+@@ -74,7 +73,7 @@ object PayloadUtil {
+             deltaArchiveManifest,
+             dataOffset,
+             deltaArchiveManifest.blockSize,
+-            raf.length(),
++            source.length,
+             true
+         )
+     }
+@@ -130,7 +129,7 @@ object PayloadUtil {
+         }
+ 
+         return when (input) {
+-            is RandomAccessFile -> {
++            is SeekableSource -> {
+                 initPayloadLocal(fileName, input, payloadOffset)
+             }
+ 
+@@ -156,15 +155,15 @@ object PayloadUtil {
+     private suspend fun extractFromLocal(
+         op: UpdateMetadata.InstallOperation,
+         partOutput: RandomAccessFile,
+-        raf: RandomAccessFile,
++        source: SeekableSource,
+         blockSize: Int,
+         offset: Long,
+     ) {
+         muteX.withLock {
+-            raf.seek(offset + op.dataOffset)
++            source.seek(offset + op.dataOffset)
+             partOutput.seek(op.dstExtentsList[0].startBlock * blockSize)
+ 
+-            val otaInputStream = Channels.newInputStream(raf.channel)
++            val otaInputStream = source.inputStream()
+             val copyCompressedData: (CompressorInputStream) -> Unit = { compressorInputStream ->
+                 IOUtils.copy(compressorInputStream, FileOutputStream(partOutput.fd))
+             }
+@@ -184,7 +183,7 @@ object PayloadUtil {
+ 
+                 UpdateMetadata.InstallOperation.Type.REPLACE -> {
+                     val data = ByteArray(op.dataLength.toInt())
+-                    raf.readFully(data)
++                    source.readFully(data)
+                     partOutput.write(data)
+                 }
+ 
+@@ -276,7 +275,7 @@ object PayloadUtil {
+             ).use { partOutput ->
+                 metadataPartition.operationsList.forEach { operation ->
+                     when (input) {
+-                        is RandomAccessFile -> {
++                        is SeekableSource -> {
+                             extractFromLocal(
+                                 operation,
+                                 partOutput,
+@@ -302,6 +301,32 @@ object PayloadUtil {
+         }
+     }
+ 
++    /** 从任意可随机读的数据源里定位 payload.bin 的偏移（本地路径 / SAF Uri 都走这里） */
++    suspend fun getPayloadOffset(source: SeekableSource, fileName: String): Long {
++        if (fileName.endsWith(".bin", ignoreCase = true)) {
++            return 0L
++        }
++        val endBytes = ByteArray(4096)
++        return withContext(Dispatchers.IO) {
++            val length = source.length
++            if (length < endBytes.size) {
++                throw IOException("Selected file is too small to be an OTA package")
++            }
++            source.seek(length - endBytes.size)
++            source.readFully(endBytes)
++            val centralDirectoryInfo = locateCentralDirectory(endBytes, length)
++            source.seek(centralDirectoryInfo.offset)
++            val centralDirectory = ByteArray(centralDirectoryInfo.size.toInt())
++            source.readFully(centralDirectory)
++            val localHeaderOffset =
++                locateLocalFileHeader(centralDirectory, "payload.bin")
++            val localHeaderBytes = ByteArray(256)
++            source.seek(localHeaderOffset)
++            source.readFully(localHeaderBytes)
++            locateLocalFileOffset(localHeaderBytes) + localHeaderOffset
++        }
++    }
++
+     suspend fun getPayloadOffset(pathOrUrl: String): Long {
+         var payloadOffset = -1L
+         val endBytes = ByteArray(4096)
+diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/RandomAccessFileUtil.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/RandomAccessFileUtil.kt
+index 205ac66..1f3da59 100644
+--- a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/RandomAccessFileUtil.kt
++++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/RandomAccessFileUtil.kt
+@@ -1,12 +1,19 @@
+ package com.rcmiku.payload.dumper.compose.utils
+ 
+-import java.io.RandomAccessFile
+-
++/**
++ * 保存当前解析用的数据源，供 DumpUtil 在导出分区时随机读取。
++ * 每次重新解析时关闭上一个数据源，避免 fd 泄漏。
++ */
+ object RandomAccessFileUtil {
+ 
+-    lateinit var raf: RandomAccessFile
++    private var current: SeekableSource? = null
++
++    lateinit var source: SeekableSource
++        private set
+ 
+-    fun init(raf: RandomAccessFile) {
+-        this.raf = raf
++    fun init(source: SeekableSource) {
++        runCatching { current?.close() }
++        this.source = source
++        this.current = source
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/SeekableSource.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/SeekableSource.kt
+new file mode 100644
+index 0000000..59ec5d7
+--- /dev/null
++++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/SeekableSource.kt
+@@ -0,0 +1,99 @@
++package com.rcmiku.payload.dumper.compose.utils
++
++import com.rcmiku.payload.dumper.compose.utils.MiscUtil.toInt
++import com.rcmiku.payload.dumper.compose.utils.MiscUtil.toLong
++import java.io.Closeable
++import java.io.EOFException
++import java.io.InputStream
++import java.io.RandomAccessFile
++import java.nio.ByteBuffer
++import java.nio.channels.Channels
++import java.nio.channels.FileChannel
++
++/**
++ * 可随机读取的数据源。
++ *
++ * 解析层不再依赖“真实文件路径”：本地路径转成 [RandomAccessFileSource]，
++ * SAF 返回的 content:// Uri 转成 [ParcelFileSource]。
++ */
++interface SeekableSource : Closeable {
++
++    val length: Long
++
++    val position: Long
++
++    fun seek(position: Long)
++
++    fun readFully(buffer: ByteArray)
++
++    fun inputStream(): InputStream
++
++    fun readLong(): Long {
++        val bytes = ByteArray(8)
++        readFully(bytes)
++        return bytes.toLong()
++    }
++
++    fun readInt(): Int {
++        val bytes = ByteArray(4)
++        readFully(bytes)
++        return bytes.toInt()
++    }
++}
++
++/** 真实文件路径 */
++class RandomAccessFileSource(private val raf: RandomAccessFile) : SeekableSource {
++
++    override val length: Long
++        get() = raf.length()
++
++    override val position: Long
++        get() = raf.filePointer
++
++    override fun seek(position: Long) = raf.seek(position)
++
++    override fun readFully(buffer: ByteArray) = raf.readFully(buffer)
++
++    override fun inputStream(): InputStream = Channels.newInputStream(raf.channel)
++
++    override fun close() = raf.close()
++}
++
++/**
++ * SAF content:// Uri。
++ *
++ * 用 ContentResolver 打开 ParcelFileDescriptor，再拿 FileChannel 做随机读，
++ * 不再关心 provider 返回的是 primary: / raw: / msf: / 数字 id。
++ */
++class ParcelFileSource(
++    private val channel: FileChannel,
++    private val owner: Closeable? = null,
++    private val knownSize: Long = -1L
++) : SeekableSource {
++
++    override val length: Long
++        get() = knownSize.takeIf { it >= 0L } ?: channel.size()
++
++    override val position: Long
++        get() = channel.position()
++
++    override fun seek(position: Long) {
++        channel.position(position)
++    }
++
++    override fun readFully(buffer: ByteArray) {
++        val byteBuffer = ByteBuffer.wrap(buffer)
++        while (byteBuffer.hasRemaining()) {
++            if (channel.read(byteBuffer) < 0) {
++                throw EOFException("Unexpected end of file")
++            }
++        }
++    }
++
++    override fun inputStream(): InputStream = Channels.newInputStream(channel)
++
++    override fun close() {
++        runCatching { channel.close() }
++        runCatching { owner?.close() }
++    }
++}
