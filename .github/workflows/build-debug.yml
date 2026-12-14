@@ -1,6 +1,6 @@
-name: Build Debug APK
+name: Build APK
 
-# 只允许手动触发：仓库页面 Actions -> Build Debug APK -> Run workflow
+# 只允许手动触发：仓库页面 Actions -> Build APK -> Run workflow
 on:
   workflow_dispatch:
     inputs:
@@ -13,18 +13,18 @@ on:
         type: string
         default: ".github/patches/android17-local-pick.patch"
 
-run-name: Build debug APK
+run-name: Build mini APK
 
 concurrency:
-  group: build-debug-${{ github.ref }}
+  group: build-apk-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  build-debug:
-    name: assembleDebug
+  build-mini:
+    name: assembleMini
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -93,15 +93,14 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build APKs
+      - name: Build APK
         shell: bash
         env:
           GRADLE_OPTS: "-Xmx3g -Dfile.encoding=UTF-8"
         run: |
           chmod +x gradlew
-          # debug: 未压缩、含 Compose 调试工具，体积大，便于排查
-          # mini : release 的 R8/资源压缩 + debug 签名，体积接近正式版
-          ./gradlew --no-daemon --console=plain --stacktrace assembleDebug assembleMini
+          # mini = release 的 R8/资源压缩 + debug 签名，体积接近正式版，可直接安装
+          ./gradlew --no-daemon --console=plain --stacktrace assembleMini
 
       - name: Collect APK info
         id: apk
@@ -109,36 +108,32 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          APKS=(app/build/outputs/apk/debug/*.apk app/build/outputs/apk/mini/*.apk)
+          APKS=(app/build/outputs/apk/mini/*.apk)
           if [ ${#APKS[@]} -eq 0 ]; then
             echo "::error::没有生成 APK"
             exit 1
           fi
+          APK="${APKS[0]}"
+          SHA256=$(sha256sum "$APK" | cut -d ' ' -f 1)
+          SIZE=$(du -h "$APK" | cut -f 1)
           {
-            echo "### APKs"
+            echo "### Mini APK"
             echo ""
-            echo "| 文件 | 大小 | SHA-256 |"
-            echo "| --- | --- | --- |"
-            for apk in "${APKS[@]}"; do
-              sha=$(sha256sum "$apk" | cut -d ' ' -f 1)
-              size=$(du -h "$apk" | cut -f 1)
-              echo "| \`$apk\` | $size | \`$sha\` |"
-            done
-            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 文件 | \`$(basename "$APK")\` |"
+            echo "| 大小 | $SIZE |"
+            echo "| SHA-256 | \`$SHA256\` |"
             echo "| 补丁 | ${{ inputs.apply_patch && inputs.patch_file || '未应用' }} |"
             echo "| Commit | \`${{ github.sha }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-          {
-            echo "paths<<EOF"
-            printf '%s\n' "${APKS[@]}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
 
-      - name: Upload APKs
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: payload-dumper-apks-${{ github.run_number }}
-          path: ${{ steps.apk.outputs.paths }}
+          name: payload-dumper-mini-${{ github.run_number }}
+          path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
           retention-days: 14
 
