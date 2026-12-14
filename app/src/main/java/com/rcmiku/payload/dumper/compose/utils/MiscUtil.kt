@@ -11,6 +11,8 @@ import androidx.compose.ui.unit.Dp
 import com.google.protobuf.ByteString
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.BufferedInputStream
+import java.nio.file.Files
+import java.nio.file.Paths
 import java.io.ByteArrayInputStream
 import java.io.File
 
@@ -149,15 +151,22 @@ object MiscUtil {
         }?.directory?.absolutePath
     }
 
-    /** 用 fd 的 canonicalPath 解析真实文件；解析不到就返回 null，由调用方改用 Uri 读取。 */
+    /** 用 readlink 解析 /proc/self/fd/<n>；拿不到真实路径就返回 null，由调用方改用 Uri 读取。 */
     private fun getPathFromFileDescriptor(context: Context, uri: Uri): String? {
         return try {
             context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                // 用 canonicalPath 解析 /proc/self/fd/<n> 指向的真实文件，避免依赖隐藏 API
-                val linkPath = runCatching {
-                    File("/proc/self/fd/${pfd.fd}").canonicalPath
+                // 注意：Android 上 File.canonicalPath 可能只把 /proc/self 解析成 /proc/<pid>，
+                // 得到 /proc/19004/fd/151 这种进程内路径；这里直接 readlink 拿真实文件。
+                val target = runCatching {
+                    Files.readSymbolicLink(Paths.get("/proc/self/fd/${pfd.fd}")).toString()
                 }.getOrNull()
-                linkPath?.takeIf { it.startsWith("/") && File(it).canRead() }
+
+                target?.takeIf {
+                    it.startsWith("/") &&
+                        !it.startsWith("/proc/") &&
+                        !it.endsWith(" (deleted)") &&
+                        File(it).canRead()
+                }
             }
         } catch (throwable: Throwable) {
             null

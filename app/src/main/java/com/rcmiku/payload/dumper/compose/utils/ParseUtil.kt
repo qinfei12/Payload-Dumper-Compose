@@ -72,6 +72,9 @@ class ParseUtil {
                 }
             }
 
+            // 旧版本可能把 /proc/<pid>/fd/<n> 存进了偏好设置；进程重启后它已失效
+            pathOrUrl.startsWith("/proc/") -> showToast(R.string.url_error_message)
+
             pathOrUrl.isReadable() -> {
                 handleParsing(pathOrUrl, onSuccess) {
                     val source = withContext(Dispatchers.IO) { openFileSource(pathOrUrl) }

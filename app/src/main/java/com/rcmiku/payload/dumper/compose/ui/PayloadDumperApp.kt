@@ -145,12 +145,12 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
                 }
                 selectedUri.value = picked
                 val realPath = getRealPathFromUri(context = AppContextUtil.context, uri = picked)
-                if (realPath != null && !realPath.startsWith("/proc/self/fd/")) {
+                if (realPath != null && !realPath.startsWith("/proc/")) {
                     // provider 能给出真实文件路径：保持原来的路径显示与持久化
                     pathOrUrl.value = realPath
                     PreferencesUtil().perfSet("pathOrUrl", realPath)
                 } else {
-                    // 无法转成路径（msf:/数字 id/厂商自有 provider）：
+                    // 无法转成真实路径（msf:/数字 id/厂商自有 provider，或只有进程内 fd）：
                     // 直接保存 content:// URI，解析时用 ContentResolver 随机读。
                     val uriString = picked.toString()
                     pathOrUrl.value = uriString
