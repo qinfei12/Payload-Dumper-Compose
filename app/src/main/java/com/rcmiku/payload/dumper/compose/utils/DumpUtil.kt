@@ -46,7 +46,7 @@ class DumpUtil {
                         } else {
                             PayloadUtil.extractPartition(
                                 it,
-                                RandomAccessFileUtil.raf,
+                                RandomAccessFileUtil.source,
                                 outputDir,
                                 payload,
                                 onProgressUpdate

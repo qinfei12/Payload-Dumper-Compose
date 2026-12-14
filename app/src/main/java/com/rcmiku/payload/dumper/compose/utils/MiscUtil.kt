@@ -3,6 +3,7 @@ package com.rcmiku.payload.dumper.compose.utils
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Shape
@@ -80,28 +81,86 @@ object MiscUtil {
         }
     }
 
+    /**
+     * 把 SAF 返回的 Uri 转成可直接给 RandomAccessFile 用的真实文件路径。
+     *
+     * 依次尝试：
+     * 1. `file://` Uri
+     * 2. DownloadProvider / MediaProvider 的 `raw:<绝对路径>`
+     * 3. `primary:` / `home:`（内部存储）
+     * 4. `1234-ABCD:`（SD 卡、U 盘）
+     * 5. 打开 fd，用 /proc/self/fd/<n> 的 canonicalPath 解析真实路径
+     *
+     * 返回 null 表示拿不到路径（如 `msf:`、`msd:`、厂商自有 provider），
+     * 这种情况请直接用 ContentResolver + openFileDescriptor 读取。
+     */
     fun getRealPathFromUri(context: Context, uri: Uri): String? {
-        if (DocumentsContract.isDocumentUri(context, uri)) {
-            val docId = DocumentsContract.getDocumentId(uri)
-            val split = docId.split(":")
-            if (split.size == 2) {
-                val type = split[0]
-                val path = split[1]
-                if ("primary" == type) {
-                    return Environment.getExternalStorageDirectory().absolutePath + "/" + path
-                }
+        if (uri.scheme == "file") {
+            return uri.path?.takeIf { it.isReadable() }
+        }
+
+        val docId = when {
+            DocumentsContract.isDocumentUri(context, uri) ->
+                DocumentsContract.getDocumentId(uri)
+
+            DocumentsContract.isTreeUri(uri) ->
+                DocumentsContract.getTreeDocumentId(uri)
+
+            else -> null
+        }
+
+        if (!docId.isNullOrEmpty()) {
+            // DownloadProvider: raw:/storage/emulated/0/Download/xxx.zip
+            if (docId.startsWith("raw:")) {
+                val rawPath = docId.removePrefix("raw:")
+                if (rawPath.isReadable()) return rawPath
             }
-        } else if (DocumentsContract.isTreeUri(uri)) {
-            val treeDocumentId = DocumentsContract.getTreeDocumentId(uri)
-            val split = treeDocumentId.split(":")
-            if (split.size == 2) {
-                val type = split[0]
-                val path = split[1]
-                if ("primary" == type) {
-                    return Environment.getExternalStorageDirectory().absolutePath + "/" + path
+
+            val separator = docId.indexOf(':')
+            if (separator > 0) {
+                val volumeId = docId.substring(0, separator)
+                val relativePath = docId.substring(separator + 1)
+                if (relativePath.isNotEmpty()) {
+                    val basePath = when {
+                        volumeId.equals("primary", true) -> externalStoragePath()
+                        volumeId.equals("home", true) -> externalStoragePath()
+                        else -> getStorageVolumePath(context, volumeId)
+                    }
+                    if (basePath != null) {
+                        val fullPath = "$basePath/$relativePath"
+                        if (fullPath.isReadable()) return fullPath
+                    }
                 }
             }
         }
-        return null
+
+        return getPathFromFileDescriptor(context, uri)
+    }
+
+    private fun externalStoragePath(): String =
+        Environment.getExternalStorageDirectory().absolutePath
+
+    private fun getStorageVolumePath(context: Context, volumeId: String): String? {
+        val storageManager =
+            context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager ?: return null
+        return storageManager.storageVolumes.firstOrNull { volume ->
+            volume.uuid?.equals(volumeId, ignoreCase = true) == true ||
+                    volume.directory?.name?.equals(volumeId, ignoreCase = true) == true
+        }?.directory?.absolutePath
+    }
+
+    /** 用 fd 的 canonicalPath 解析真实文件；解析不到就返回 null，由调用方改用 Uri 读取。 */
+    private fun getPathFromFileDescriptor(context: Context, uri: Uri): String? {
+        return try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                // 用 canonicalPath 解析 /proc/self/fd/<n> 指向的真实文件，避免依赖隐藏 API
+                val linkPath = runCatching {
+                    File("/proc/self/fd/${pfd.fd}").canonicalPath
+                }.getOrNull()
+                linkPath?.takeIf { it.startsWith("/") && File(it).canRead() }
+            }
+        } catch (throwable: Throwable) {
+            null
+        }
     }
 }

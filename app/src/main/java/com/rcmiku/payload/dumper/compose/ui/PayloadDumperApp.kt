@@ -113,6 +113,8 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
     val keyboardController = LocalSoftwareKeyboardController.current
     val pathOrUrl =
         rememberSaveable { mutableStateOf(PreferencesUtil().perfGet("pathOrUrl") ?: "") }
+    // 本次选中的 SAF Uri。为 null 或与输入框文本不一致时，解析走路径分支。
+    val selectedUri = remember { mutableStateOf<Uri?>(null) }
     val partitionInfoList by viewModel.cachePartitionInfoList.collectAsState()
     val archiveInfo = viewModel.archiveInfo.collectAsState()
     val payload = viewModel.payload.collectAsState()
@@ -129,12 +131,30 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
     val searchValue = viewModel.search.collectAsState()
 
     val launcher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent(),
+        // GetContent 只会进 AOSP DocumentsUI，且拿不到持久授权；
+        // 改用 OpenDocument 后，Android 16/17 的厂商 ROM 会交给自家文件管理选择器，
+        // 同时也能用 ContentResolver 从返回的 content:// Uri 读文件。
+        contract = ActivityResultContracts.OpenDocument(),
         onResult = { uri: Uri? ->
-            uri?.let {
-                getRealPathFromUri(context = AppContextUtil.context, uri)?.let { path ->
-                    pathOrUrl.value = path
-                    PreferencesUtil().perfSet("pathOrUrl", path)
+            uri?.let { picked ->
+                runCatching {
+                    AppContextUtil.context.contentResolver.takePersistableUriPermission(
+                        picked,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                selectedUri.value = picked
+                val realPath = getRealPathFromUri(context = AppContextUtil.context, uri = picked)
+                if (realPath != null && !realPath.startsWith("/proc/self/fd/")) {
+                    // provider 能给出真实文件路径：保持原来的路径显示与持久化
+                    pathOrUrl.value = realPath
+                    PreferencesUtil().perfSet("pathOrUrl", realPath)
+                } else {
+                    // 无法转成路径（msf:/数字 id/厂商自有 provider）：
+                    // 直接保存 content:// URI，解析时用 ContentResolver 随机读。
+                    val uriString = picked.toString()
+                    pathOrUrl.value = uriString
+                    PreferencesUtil().perfSet("pathOrUrl", uriString)
                 }
             }
         }
@@ -309,7 +329,7 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
                                 title = stringResource(R.string.from_local),
                                 onClick = {
                                     if (isManageExternalStoragePermissionGranted())
-                                        launcher.launch("application/zip")
+                                        launcher.launch(arrayOf("application/zip"))
                                     else
                                         showRequestPermissionDialog.value = true
                                 }
@@ -349,6 +369,11 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
                                     coroutineScope.launch {
                                         ParseUtil().parse(
                                             pathOrUrl = pathOrUrl.value,
+                                            // 只有输入框内容仍是选中的 Uri 时才用 Uri 读，
+                                            // 用户手动改过路径则忽略旧的 Uri
+                                            uri = selectedUri.value?.takeIf {
+                                                it.toString() == pathOrUrl.value
+                                            },
                                             onSuccess = { payloadTemp ->
                                                 viewModel.initPayloadDumper(payload = payloadTemp)
                                                 focusManager.clearFocus()

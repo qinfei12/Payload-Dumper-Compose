@@ -24,7 +24,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.nio.channels.Channels
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
@@ -40,33 +39,33 @@ object PayloadUtil {
 
     private fun initPayloadLocal(
         fileName: String,
-        raf: RandomAccessFile,
+        source: SeekableSource,
         payloadOffset: Long
     ): Payload {
-        raf.seek(payloadOffset)
+        source.seek(payloadOffset)
         val magicBytes = ByteArray(4)
 
-        raf.readFully(magicBytes)
+        source.readFully(magicBytes)
         if (String(magicBytes, StandardCharsets.UTF_8) != MAGIC_VALUE) {
             throw RuntimeException("Invalid magic value")
         }
 
-        val fileFormatVersion = raf.readLong()
+        val fileFormatVersion = source.readLong()
         if (fileFormatVersion != FORMAT_VERSION) {
             throw RuntimeException("Unsupported file format version")
         }
 
-        val manifestSize = raf.readLong()
-        val metadataSignatureSize = raf.readInt()
+        val manifestSize = source.readLong()
+        val metadataSignatureSize = source.readInt()
 
         val manifest = ByteArray(manifestSize.toInt())
-        raf.readFully(manifest)
+        source.readFully(manifest)
 
         val metadataSignatureMessage = ByteArray(metadataSignatureSize)
-        raf.readFully(metadataSignatureMessage)
+        source.readFully(metadataSignatureMessage)
 
         val deltaArchiveManifest = UpdateMetadata.DeltaArchiveManifest.parseFrom(manifest)
-        val dataOffset: Long = raf.channel.position()
+        val dataOffset: Long = source.position
         val payloadHeader = PayloadHeader(fileFormatVersion, manifestSize, metadataSignatureSize)
         return Payload(
             fileName,
@@ -74,7 +73,7 @@ object PayloadUtil {
             deltaArchiveManifest,
             dataOffset,
             deltaArchiveManifest.blockSize,
-            raf.length(),
+            source.length,
             true
         )
     }
@@ -130,7 +129,7 @@ object PayloadUtil {
         }
 
         return when (input) {
-            is RandomAccessFile -> {
+            is SeekableSource -> {
                 initPayloadLocal(fileName, input, payloadOffset)
             }
 
@@ -156,15 +155,15 @@ object PayloadUtil {
     private suspend fun extractFromLocal(
         op: UpdateMetadata.InstallOperation,
         partOutput: RandomAccessFile,
-        raf: RandomAccessFile,
+        source: SeekableSource,
         blockSize: Int,
         offset: Long,
     ) {
         muteX.withLock {
-            raf.seek(offset + op.dataOffset)
+            source.seek(offset + op.dataOffset)
             partOutput.seek(op.dstExtentsList[0].startBlock * blockSize)
 
-            val otaInputStream = Channels.newInputStream(raf.channel)
+            val otaInputStream = source.inputStream()
             val copyCompressedData: (CompressorInputStream) -> Unit = { compressorInputStream ->
                 IOUtils.copy(compressorInputStream, FileOutputStream(partOutput.fd))
             }
@@ -184,7 +183,7 @@ object PayloadUtil {
 
                 UpdateMetadata.InstallOperation.Type.REPLACE -> {
                     val data = ByteArray(op.dataLength.toInt())
-                    raf.readFully(data)
+                    source.readFully(data)
                     partOutput.write(data)
                 }
 
@@ -276,7 +275,7 @@ object PayloadUtil {
             ).use { partOutput ->
                 metadataPartition.operationsList.forEach { operation ->
                     when (input) {
-                        is RandomAccessFile -> {
+                        is SeekableSource -> {
                             extractFromLocal(
                                 operation,
                                 partOutput,
@@ -299,6 +298,32 @@ object PayloadUtil {
                     onProgressUpdate((partOutput.channel.position()))
                 }
             }
+        }
+    }
+
+    /** 从任意可随机读的数据源里定位 payload.bin 的偏移（本地路径 / SAF Uri 都走这里） */
+    suspend fun getPayloadOffset(source: SeekableSource, fileName: String): Long {
+        if (fileName.endsWith(".bin", ignoreCase = true)) {
+            return 0L
+        }
+        val endBytes = ByteArray(4096)
+        return withContext(Dispatchers.IO) {
+            val length = source.length
+            if (length < endBytes.size) {
+                throw IOException("Selected file is too small to be an OTA package")
+            }
+            source.seek(length - endBytes.size)
+            source.readFully(endBytes)
+            val centralDirectoryInfo = locateCentralDirectory(endBytes, length)
+            source.seek(centralDirectoryInfo.offset)
+            val centralDirectory = ByteArray(centralDirectoryInfo.size.toInt())
+            source.readFully(centralDirectory)
+            val localHeaderOffset =
+                locateLocalFileHeader(centralDirectory, "payload.bin")
+            val localHeaderBytes = ByteArray(256)
+            source.seek(localHeaderOffset)
+            source.readFully(localHeaderBytes)
+            locateLocalFileOffset(localHeaderBytes) + localHeaderOffset
         }
     }
 
