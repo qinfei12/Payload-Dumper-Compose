@@ -69,7 +69,13 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        # v3 默认会安装已被 Google 下架的 `tools` 包，2026 年起会直接失败：
+        #   Warning: Failed to find package 'tools'
+        # v4 改成默认只装 platform-tools（node24）。
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+          accept-android-sdk-licenses: true
 
       - name: Install SDK packages
         shell: bash
