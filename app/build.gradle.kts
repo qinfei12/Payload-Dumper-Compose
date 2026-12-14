@@ -43,6 +43,14 @@ android {
         debug {
             applicationIdSuffix = ".debug"
         }
+        // release 的压缩配置 + debug 签名：CI 没有 release keystore，
+        // 用它生成体积接近正式版、可直接安装的包（包名仍带 .debug）。
+        create("mini") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
