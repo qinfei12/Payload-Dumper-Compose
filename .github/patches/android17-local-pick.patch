@@ -1,8 +1,18 @@
 diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/ui/PayloadDumperApp.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/ui/PayloadDumperApp.kt
-index 10866db..5afb981 100644
+index 10866db..5bae2f8 100644
 --- a/app/src/main/java/com/rcmiku/payload/dumper/compose/ui/PayloadDumperApp.kt
 +++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/ui/PayloadDumperApp.kt
-@@ -113,6 +113,8 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
+@@ -66,7 +66,9 @@ import dev.chrisbanes.haze.HazeStyle
+ import dev.chrisbanes.haze.HazeTint
+ import dev.chrisbanes.haze.hazeEffect
+ import dev.chrisbanes.haze.hazeSource
++import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ import top.yukonga.miuix.kmp.basic.ButtonDefaults
+ import top.yukonga.miuix.kmp.basic.Card
+ import top.yukonga.miuix.kmp.basic.Icon
+@@ -113,6 +115,8 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
      val keyboardController = LocalSoftwareKeyboardController.current
      val pathOrUrl =
          rememberSaveable { mutableStateOf(PreferencesUtil().perfGet("pathOrUrl") ?: "") }
@@ -11,7 +21,7 @@ index 10866db..5afb981 100644
      val partitionInfoList by viewModel.cachePartitionInfoList.collectAsState()
      val archiveInfo = viewModel.archiveInfo.collectAsState()
      val payload = viewModel.payload.collectAsState()
-@@ -129,12 +131,30 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
+@@ -129,12 +133,35 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
      val searchValue = viewModel.search.collectAsState()
  
      val launcher = rememberLauncherForActivityResult(
@@ -33,21 +43,26 @@ index 10866db..5afb981 100644
 +                    )
 +                }
 +                selectedUri.value = picked
-+                val realPath = getRealPathFromUri(context = AppContextUtil.context, uri = picked)
-+                if (realPath != null && !realPath.startsWith("/proc/")) {
-+                    // provider 能给出真实文件路径：保持原来的路径显示与持久化
-+                    pathOrUrl.value = realPath
-+                    PreferencesUtil().perfSet("pathOrUrl", realPath)
-+                } else {
-+                    // 无法转成真实路径（msf:/数字 id/厂商自有 provider，或只有进程内 fd）：
-+                    // 直接保存 content:// URI，解析时用 ContentResolver 随机读。
-+                    val uriString = picked.toString()
-+                    pathOrUrl.value = uriString
-+                    PreferencesUtil().perfSet("pathOrUrl", uriString)
++                coroutineScope.launch {
++                    // 反查真实路径要查 MediaStore / 打开 fd，放到 IO 线程，避免卡住选择回调。
++                    val realPath = withContext(Dispatchers.IO) {
++                        getRealPathFromUri(context = AppContextUtil.context, uri = picked)
++                    }
++                    if (realPath != null) {
++                        // provider 能给出真实文件路径：保持原来的路径显示与持久化
++                        pathOrUrl.value = realPath
++                        PreferencesUtil().perfSet("pathOrUrl", realPath)
++                    } else {
++                        // 无法转成真实路径（只有进程内 fd / 厂商自有 provider）：
++                        // 直接保存 content:// URI，解析时用 ContentResolver 随机读。
++                        val uriString = picked.toString()
++                        pathOrUrl.value = uriString
++                        PreferencesUtil().perfSet("pathOrUrl", uriString)
++                    }
                  }
              }
          }
-@@ -309,7 +329,7 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
+@@ -309,7 +336,7 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
                                  title = stringResource(R.string.from_local),
                                  onClick = {
                                      if (isManageExternalStoragePermissionGranted())
@@ -56,7 +71,7 @@ index 10866db..5afb981 100644
                                      else
                                          showRequestPermissionDialog.value = true
                                  }
-@@ -349,6 +369,11 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
+@@ -349,6 +376,11 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
                                      coroutineScope.launch {
                                          ParseUtil().parse(
                                              pathOrUrl = pathOrUrl.value,
@@ -82,18 +97,19 @@ index a288cf5..0e62a33 100644
                                  payload,
                                  onProgressUpdate
 diff --git a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/MiscUtil.kt b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/MiscUtil.kt
-index 165a98c..1a3780e 100644
+index 165a98c..a00b920 100644
 --- a/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/MiscUtil.kt
 +++ b/app/src/main/java/com/rcmiku/payload/dumper/compose/utils/MiscUtil.kt
-@@ -3,6 +3,7 @@ package com.rcmiku.payload.dumper.compose.utils
+@@ -3,13 +3,17 @@ package com.rcmiku.payload.dumper.compose.utils
  import android.content.Context
  import android.net.Uri
  import android.os.Environment
 +import android.os.storage.StorageManager
  import android.provider.DocumentsContract
++import android.provider.MediaStore
  import androidx.compose.foundation.shape.RoundedCornerShape
  import androidx.compose.ui.graphics.Shape
-@@ -10,6 +11,8 @@ import androidx.compose.ui.unit.Dp
+ import androidx.compose.ui.unit.Dp
  import com.google.protobuf.ByteString
  import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  import java.io.BufferedInputStream
@@ -102,7 +118,7 @@ index 165a98c..1a3780e 100644
  import java.io.ByteArrayInputStream
  import java.io.File
  
-@@ -80,28 +83,93 @@ object MiscUtil {
+@@ -80,28 +84,170 @@ object MiscUtil {
          }
      }
  
@@ -112,11 +128,12 @@ index 165a98c..1a3780e 100644
 +     * 依次尝试：
 +     * 1. `file://` Uri
 +     * 2. DownloadProvider / MediaProvider 的 `raw:<绝对路径>`
-+     * 3. `primary:` / `home:`（内部存储）
-+     * 4. `1234-ABCD:`（SD 卡、U 盘）
-+     * 5. 打开 fd，用 /proc/self/fd/<n> 的 canonicalPath 解析真实路径
++     * 3. MediaProvider 的 `msf:<id>` / `msd:<id>` / 纯数字 id（用 MediaStore 反查）
++     * 4. `primary:` / `home:`（内部存储）
++     * 5. `1234-ABCD:`（SD 卡、U 盘）
++     * 6. 打开 fd，用 readlink 解析真实路径
 +     *
-+     * 返回 null 表示拿不到路径（如 `msf:`、`msd:`、厂商自有 provider），
++     * 返回 null 表示拿不到路径（如只有进程内 fd、厂商自有 provider），
 +     * 这种情况请直接用 ContentResolver + openFileDescriptor 读取。
 +     */
      fun getRealPathFromUri(context: Context, uri: Uri): String? {
@@ -147,6 +164,12 @@ index 165a98c..1a3780e 100644
 +            if (docId.startsWith("raw:")) {
 +                val rawPath = docId.removePrefix("raw:")
 +                if (rawPath.isReadable()) return rawPath
++            }
++
++            // MediaProvider 通常只给一个数据库 id（msf:123、msd:123 或纯数字），
++            // 这里用 MediaStore 反查真实路径，这样界面能像以前一样显示 /storage/...。
++            if (uri.authority?.contains("media") == true) {
++                getPathFromMediaStore(context, docId)?.let { return it }
 +            }
 +
 +            val separator = docId.indexOf(':')
@@ -190,6 +213,66 @@ index 165a98c..1a3780e 100644
 +        }?.directory?.absolutePath
 +    }
 +
++    /**
++     * 用 MediaStore 把 MediaProvider 的文档 id 反查成真实路径。
++     *
++     * Android 11+ 的文档选择器经常只返回 `msf:123` / `msd:123` / `123`，
++     * 这些 id 就是 MediaStore.Files 的 `_id`。优先用 `_data`，
++     * 拿不到时用 `relative_path` + `display_name` 拼出路径（仍受所有文件权限校验）。
++     */
++    private fun getPathFromMediaStore(context: Context, docId: String): String? {
++        return try {
++            val id = docId.substringAfterLast(':').toLongOrNull() ?: return null
++            if (id <= 0L) return null
++
++            val projection = arrayOf(
++                MediaStore.MediaColumns.DATA,
++                MediaStore.MediaColumns.RELATIVE_PATH,
++                MediaStore.MediaColumns.DISPLAY_NAME,
++                MediaStore.MediaColumns.VOLUME_NAME
++            )
++            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
++
++            context.contentResolver
++                .query(collection, projection, "${MediaStore.MediaColumns._ID}=?", arrayOf("$id"), null)
++                ?.use { cursor ->
++                    if (!cursor.moveToFirst()) return null
++
++                    val data = cursor.getString(0)
++                    if (!data.isNullOrEmpty()) {
++                        data.toExistingFile()?.let { return it }
++                    }
++
++                    val relativePath = cursor.getString(1).orEmpty().trim('/')
++                    val displayName = cursor.getString(2).orEmpty()
++                    if (displayName.isEmpty()) return null
++
++                    val volumeName = cursor.getString(3).orEmpty()
++                    val root = if (volumeName.isEmpty() || volumeName.equals("external_primary", true)) {
++                        externalStoragePath()
++                    } else {
++                        "/storage/$volumeName"
++                    }
++
++                    buildString {
++                        append(root.trimEnd('/'))
++                        if (relativePath.isNotEmpty()) {
++                            append('/').append(relativePath)
++                        }
++                        append('/').append(displayName)
++                    }.toExistingFile()
+                 }
++        } catch (throwable: Throwable) {
++            null
++        }
++    }
++
++    /** 真实存在、可读、且是普通文件（目录/已删除的 MediaStore 脏数据都会被过滤）。 */
++    private fun String.toExistingFile(): String? {
++        val file = File(this)
++        return takeIf { file.isFile && file.canRead() }
++    }
++
 +    /** 用 readlink 解析 /proc/self/fd/<n>；拿不到真实路径就返回 null，由调用方改用 Uri 读取。 */
 +    private fun getPathFromFileDescriptor(context: Context, uri: Uri): String? {
 +        return try {
@@ -198,17 +281,27 @@ index 165a98c..1a3780e 100644
 +                // 得到 /proc/19004/fd/151 这种进程内路径；这里直接 readlink 拿真实文件。
 +                val target = runCatching {
 +                    Files.readSymbolicLink(Paths.get("/proc/self/fd/${pfd.fd}")).toString()
-+                }.getOrNull()
++                }.getOrNull()?.let { normalizeStoragePath(it) }
 +
 +                target?.takeIf {
 +                    it.startsWith("/") &&
 +                        !it.startsWith("/proc/") &&
-+                        !it.endsWith(" (deleted)") &&
-+                        File(it).canRead()
-                 }
++                        !it.endsWith(" (deleted)")
++                }?.toExistingFile()
              }
 +        } catch (throwable: Throwable) {
 +            null
++        }
++    }
++
++    /** 有的 provider 返回 /mnt/user/0/emulated/...，统一成对用户友好的 /storage/emulated/... */
++    private fun normalizeStoragePath(path: String): String {
++        return when {
++            path.startsWith("/mnt/user/0/emulated/") ->
++                path.replaceFirst("/mnt/user/0/emulated/", "/storage/emulated/0/")
++
++            path == "/mnt/user/0/emulated" -> "/storage/emulated/0"
++            else -> path
          }
 -        return null
      }

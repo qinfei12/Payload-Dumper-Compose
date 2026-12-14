@@ -66,7 +66,9 @@ import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
@@ -144,17 +146,22 @@ fun PayloadDumperApp(viewModel: PayloadDumperViewModel) {
                     )
                 }
                 selectedUri.value = picked
-                val realPath = getRealPathFromUri(context = AppContextUtil.context, uri = picked)
-                if (realPath != null && !realPath.startsWith("/proc/")) {
-                    // provider 能给出真实文件路径：保持原来的路径显示与持久化
-                    pathOrUrl.value = realPath
-                    PreferencesUtil().perfSet("pathOrUrl", realPath)
-                } else {
-                    // 无法转成真实路径（msf:/数字 id/厂商自有 provider，或只有进程内 fd）：
-                    // 直接保存 content:// URI，解析时用 ContentResolver 随机读。
-                    val uriString = picked.toString()
-                    pathOrUrl.value = uriString
-                    PreferencesUtil().perfSet("pathOrUrl", uriString)
+                coroutineScope.launch {
+                    // 反查真实路径要查 MediaStore / 打开 fd，放到 IO 线程，避免卡住选择回调。
+                    val realPath = withContext(Dispatchers.IO) {
+                        getRealPathFromUri(context = AppContextUtil.context, uri = picked)
+                    }
+                    if (realPath != null) {
+                        // provider 能给出真实文件路径：保持原来的路径显示与持久化
+                        pathOrUrl.value = realPath
+                        PreferencesUtil().perfSet("pathOrUrl", realPath)
+                    } else {
+                        // 无法转成真实路径（只有进程内 fd / 厂商自有 provider）：
+                        // 直接保存 content:// URI，解析时用 ContentResolver 随机读。
+                        val uriString = picked.toString()
+                        pathOrUrl.value = uriString
+                        PreferencesUtil().perfSet("pathOrUrl", uriString)
+                    }
                 }
             }
         }
